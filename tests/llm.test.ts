@@ -1848,6 +1848,94 @@ describe('memory topic model projection', () => {
     expect(JSON.stringify(error)).not.toContain('PRIVATE');
   });
 
+  it.each(['thrown', 'finish'] as const)('retries adapter INVALID_TOOL_ARGUMENTS as schema-invalid for topicProjector (%s)', async (mode) => {
+    const rawMsg = 'Tool call "stratagate_project_memory_topics": Expected \',\' or \'}\' after property value in JSON at position 2100\n\nReceived arguments:\n{"topics":[{"title":"PRIVATE_TOPIC","threadId":"20261025_142957_845152"}'
+    const invalidResponse = mode === 'thrown'
+      ? { thrown: Object.assign(new Error(rawMsg), { code: 'INVALID_TOOL_ARGUMENTS' }) }
+      : { providerFinish: 'error' as const, failure: { code: 'INVALID_TOOL_ARGUMENTS', message: rawMsg } }
+
+    const recovered = modelBridge([invalidResponse, { tool: proposal() }])
+    const recoveredDiag = new DiagnosticsRecorder(':memory:')
+    recovered.bridge.setDiagnostics(recoveredDiag, () => 'test:topic')
+    try {
+      expect(await recovered.bridge.run(recovered.session, () => recovered.bridge.topicProjector(context()))).toEqual(proposal())
+      expect(recovered.calls).toHaveBeenCalledTimes(2)
+      const snap = recoveredDiag.snapshot('test:topic', { details: true })
+      expect(snap.stages.topicProjector).toMatchObject({ operations: 1, operationsSucceeded: 1, operationsRecovered: 1, retries: 1, validationFailures: 1, modelFailed: 1 })
+      expect(snap.records.every((record) => record.category === 'validation')).toBe(true)
+      expect(JSON.stringify(snap)).not.toContain('PRIVATE_TOPIC')
+    } finally {
+      recoveredDiag.close()
+    }
+
+    const failed = modelBridge([invalidResponse, invalidResponse])
+    const failedDiag = new DiagnosticsRecorder(':memory:')
+    failed.bridge.setDiagnostics(failedDiag, () => 'test:topic')
+    try {
+      const error = await failed.bridge.run(failed.session, () => failed.bridge.topicProjector(context())).catch((caught: unknown) => caught) as TopicProjectionError
+      expect(failed.calls).toHaveBeenCalledTimes(2)
+      expect(error).toBeInstanceOf(TopicProjectionError)
+      expect(error.diagnostics).toMatchObject({ category: 'schema-invalid', reason: 'tool arguments are not valid JSON', modelCalls: 2 })
+      expect(error).not.toHaveProperty('cause')
+      expect(JSON.stringify(error)).not.toContain('PRIVATE_TOPIC')
+      const snap = failedDiag.snapshot('test:topic', { details: true })
+      expect(snap.stages.topicProjector).toMatchObject({ operations: 1, operationsFailed: 1, retries: 1, validationFailures: 2, modelFailed: 2 })
+      expect(snap.records.every((record) => record.category === 'validation')).toBe(true)
+      expect(JSON.stringify(snap)).not.toContain('PRIVATE_TOPIC')
+    } finally {
+      failedDiag.close()
+    }
+  })
+
+  it('retries adapter INVALID_TOOL_ARGUMENTS on extractor without misclassifying 429 in received arguments', async () => {
+    const rawMsg = 'Tool call "stratagate_extract_event_cards": Expected \',\' or \'}\' after property value in JSON at position 3427\n\nReceived arguments:\n{"shouldExtract":true,"events":[{"title":"PRIVATE_EVENT","temporal":{"threadId":"20261025_142957_845152"}}'
+    const invalidResponse = { thrown: Object.assign(new Error(rawMsg), { code: 'INVALID_TOOL_ARGUMENTS' }) }
+    const extractionContext: ExtractionContext = {
+      previous: null,
+      next: null,
+      timeline: [],
+      target: {
+        id: 'blk_1', sequence: 1, threadId: 't1', startTurn: 1, endTurn: 1,
+        processingStatus: 'pending', shouldExtract: true,
+        l3Condensed: '', l4Readable: '',
+        l5Raw: [{ id: 'msg_1', role: 'user', content: 'remember this', createdAt: '2026-12-19T00:00:00Z' }],
+        pointerCurrentLevel: 5, pointerAnchorLevel: 5, pointerAnchorBlockPosition: 0, lastLiftedBy: null, lastLiftedAt: null,
+        createdAt: '2026-12-19T00:00:00Z',
+      },
+    }
+    const validExtraction = { shouldExtract: false, reason: 'none', events: [] }
+
+    const recovered = modelBridge([invalidResponse, { tool: validExtraction }])
+    const recoveredDiag = new DiagnosticsRecorder(':memory:')
+    recovered.bridge.setDiagnostics(recoveredDiag, () => 'test:extract')
+    try {
+      const result = await recovered.bridge.run(recovered.session, () => recovered.bridge.extractor(extractionContext))
+      expect(result.shouldExtract).toBe(false)
+      expect(recovered.calls).toHaveBeenCalledTimes(2)
+      const snap = recoveredDiag.snapshot('test:extract', { details: true })
+      expect(snap.stages.extractor).toMatchObject({ operations: 1, operationsSucceeded: 1, operationsRecovered: 1, retries: 1, validationFailures: 1, modelFailed: 1 })
+      expect(snap.records.every((record) => record.category === 'validation')).toBe(true)
+      expect(JSON.stringify(snap)).not.toContain('PRIVATE_EVENT')
+      expect(JSON.stringify(snap)).not.toContain('142957')
+    } finally {
+      recoveredDiag.close()
+    }
+
+    const failed = modelBridge([invalidResponse, invalidResponse])
+    const failedDiag = new DiagnosticsRecorder(':memory:')
+    failed.bridge.setDiagnostics(failedDiag, () => 'test:extract')
+    try {
+      await expect(failed.bridge.run(failed.session, () => failed.bridge.extractor(extractionContext))).rejects.toBeInstanceOf(ModelJsonResponseError)
+      expect(failed.calls).toHaveBeenCalledTimes(2)
+      const snap = failedDiag.snapshot('test:extract', { details: true })
+      expect(snap.stages.extractor).toMatchObject({ operations: 1, operationsFailed: 1, retries: 1, validationFailures: 2, modelFailed: 2 })
+      expect(snap.records.every((record) => record.category === 'validation')).toBe(true)
+      expect(JSON.stringify(snap)).not.toContain('PRIVATE_EVENT')
+    } finally {
+      failedDiag.close()
+    }
+  })
+
 })
 
 describe('DeepSeek Harness adapter readiness', () => {

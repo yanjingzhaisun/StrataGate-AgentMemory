@@ -4,8 +4,10 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createRequire } from 'node:module'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import { TopicProjectionError } from '@diqier/stratagate'
 import { describe, expect, it, vi } from 'vitest'
-import { DiagnosticsRecorder, diagnosticText, formatLocalDay, observeModelStream } from '../src/diagnostics.js'
+import { DiagnosticsRecorder, diagnosticCategory, diagnosticText, formatLocalDay, observeModelStream } from '../src/diagnostics.js'
+import { ModelJsonResponseError } from '../src/json-response.js'
 
 const scope = { namespace: 'test:one', stage: 'extractor' as const }
 const route = { provider: 'test', model: 'test' }
@@ -225,6 +227,88 @@ describe('local operational diagnostics', () => {
     } finally {
       recorder.close()
       await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('strips Received arguments payloads and avoids false rate-limit, auth, or timeout classifications', () => {
+    const rawToolMessage = 'Tool call "stratagate_extract_event_cards": Expected \',\' or \'}\' after property value in JSON at position 3427 (line 1 column 3428)\n\nReceived arguments:\n{"events":[{"summary":"请求超时 401 403","temporal":{"threadId":"20261025_142957_845152"}}]}'
+    const codedToolError = Object.assign(new Error(rawToolMessage), { code: 'INVALID_TOOL_ARGUMENTS' })
+    const plainToolError = new Error(rawToolMessage)
+
+    expect(diagnosticCategory(codedToolError)).toBe('validation')
+    expect(diagnosticCategory(plainToolError)).toBe('validation')
+    expect(diagnosticText(codedToolError)).toBe('Tool call "stratagate_extract_event_cards": Expected \',\' or \'}\' after property value in JSON at position 3427 (line 1 column 3428)')
+    expect(diagnosticText(codedToolError)).not.toMatch(/Received arguments|142957|请求超时/)
+
+    const previewTimeoutError = new ModelJsonResponseError(
+      'StrataGate stratagate_extract_event_cards arguments were invalid: missing required property "events[0].scope"',
+      { response: '{"events":[{"summary":"upstream timeout 超时 HTTP 429 401"}]}' },
+    )
+    expect(diagnosticCategory(previewTimeoutError)).toBe('validation')
+
+    const missingToolCallError = new ModelJsonResponseError(
+      'StrataGate model response did not call stratagate_extract_event_cards exactly once',
+      { response: 'plain text mentioning timeout and 429' },
+    )
+    expect(diagnosticCategory(missingToolCallError)).toBe('validation')
+
+    const truncatedJsonError = new ModelJsonResponseError(
+      'StrataGate stratagate_extract_event_cards call was truncated before valid arguments',
+      { response: '{"events":[' },
+    )
+    expect(diagnosticCategory(truncatedJsonError)).toBe('token-limit')
+
+    expect(diagnosticCategory(new Error('Tool call "stratagate_project_memory_topics": Expected \',\' or \'}\' in JSON at position 429'))).toBe('validation')
+    expect(diagnosticCategory(new Error('Tool call "stratagate_project_memory_topics": Expected \',\' or \'}\' in JSON at position 401'))).toBe('validation')
+    expect(diagnosticCategory(new Error('Tool call "stratagate_project_memory_topics": Expected \',\' or \'}\' in JSON at position 403'))).toBe('validation')
+
+    expect(diagnosticCategory(new Error('HTTP 429 Too Many Requests'))).toBe('rate-limit')
+    expect(diagnosticCategory(new Error('{"error":{"code":429,"message":"Resource exhausted"}}'))).toBe('rate-limit')
+    expect(diagnosticCategory({ code: 'RATE_LIMIT', message: 'slow down' })).toBe('rate-limit')
+    expect(diagnosticCategory(new Error('HTTP 401 Unauthorized'))).toBe('authentication')
+    expect(diagnosticCategory(new Error('status: 403 denied'))).toBe('authentication')
+    expect(diagnosticCategory({ code: 'AUTH', message: 'bad key' })).toBe('authentication')
+  })
+
+  it('maps TopicProjectionError categories and preserves error codes from stream finish failures', async () => {
+    expect(diagnosticCategory(new TopicProjectionError('schema-invalid', 'tool arguments are not valid JSON'))).toBe('validation')
+    expect(diagnosticCategory(new TopicProjectionError('validation-failed', 'every supplied batch Event must be assigned to a topic'))).toBe('validation')
+    expect(diagnosticCategory(new TopicProjectionError('max-tokens', 'output token limit reached'))).toBe('token-limit')
+    expect(diagnosticCategory(new TopicProjectionError('timeout', 'structured model task timed out'))).toBe('timeout')
+    expect(diagnosticCategory(new TopicProjectionError('provider-failed', 'topic input exceeds model context capacity'))).toBe('token-limit')
+    expect(diagnosticCategory(new TopicProjectionError('provider-failed', 'provider or route error'))).toBe('internal')
+
+    const rateLimitedTopic = new TopicProjectionError('provider-failed', 'provider or route error')
+    Object.defineProperty(rateLimitedTopic, 'cause', { value: Object.assign(new Error('quota hit'), { code: 'RATE_LIMIT' }), configurable: true })
+    expect(diagnosticCategory(rateLimitedTopic)).toBe('rate-limit')
+
+    const recorder = new DiagnosticsRecorder(':memory:')
+    try {
+      await consume(observeModelStream(recorder, scope, route, async function* () {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: {
+              code: 'INVALID_TOOL_ARGUMENTS',
+              message: 'Tool call "stratagate_extract_event_cards": bad JSON\n\nReceived arguments:\n{"threadId":"20261025_142957_845152"}',
+            },
+          },
+        } as unknown as StreamChunk
+      }))
+      await consume(observeModelStream(recorder, scope, route, async function* () {
+        yield {
+          type: 'finish',
+          reason: { kind: 'error', failure: { code: 'RATE_LIMIT', message: 'busy' } },
+        } as unknown as StreamChunk
+      }))
+      const snap = recorder.snapshot(scope.namespace, { details: true })
+      const byDetail = new Map(snap.records.map(record => [record.detail, record.category]))
+      expect(byDetail.get('Tool call "stratagate_extract_event_cards": bad JSON')).toBe('validation')
+      expect(byDetail.get('busy')).toBe('rate-limit')
+      expect(JSON.stringify(snap)).not.toContain('142957')
+    } finally {
+      recorder.close()
     }
   })
 })

@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { DatabaseSync } from 'node:sqlite'
 import type { GenerateOptions, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
-import { estimateTokens } from '@diqier/stratagate'
+import { estimateTokens, TopicProjectionError } from '@diqier/stratagate'
+import { ModelJsonResponseError } from './json-response.js'
 
 const DAY = 86_400_000
 export const DREAMING_CACHE_READ_WEIGHT = 0.1
@@ -55,10 +56,23 @@ export function containsCredentials(value: string): boolean {
     !== value
 }
 
+function errorMessageText(value: unknown): string {
+  if (value instanceof Error) return value.message
+  if (typeof value === 'object' && value !== null && typeof (value as { message?: unknown }).message === 'string') {
+    return (value as { message: string }).message
+  }
+  return String(value ?? '')
+}
+
+function stripDiagnosticPayload(text: string): string {
+  return text
+    .split(/\r?\nRaw response(?: preview| \(full\))/i)[0]!
+    .split(/\r?\n+Received arguments:/i)[0]!
+}
+
 /** Redact before persistence as well as before rendering. Reports default to categories. */
 export function diagnosticText(value: unknown, limit = 1500): string {
-  return String(value instanceof Error ? value.message : value ?? '').slice(0, 8000)
-    .split(/\nRaw response(?: preview| \(full\))/i)[0]!
+  return stripDiagnosticPayload(errorMessageText(value).slice(0, 8000))
     .replace(/\b(?:sk[-_]|gh[opasu]_|github_pat_)[A-Za-z0-9_-]{8,}\b/g, '[credential]')
     .replace(/(["']?\b(?:api[_-]?key|token|password|passwd|secret|authorization|access[_-]?token|refresh[_-]?token)["']?\s*[:=]\s*)(["'])([\s\S]*?)\2/gi, '$1[credential]')
     .replace(/\b(?:Bearer|Basic|Token)\s+[^\s,;}]+/gi, '[credential]')
@@ -75,18 +89,98 @@ function isAbortError(error: unknown): boolean {
     && ((error as { name?: unknown }).name === 'AbortError' || (error as { code?: unknown }).code === 'ABORT_ERR')
 }
 
-export function diagnosticCategory(error: unknown): string {
+function categoryFromCode(error: unknown): string | undefined {
+  const seen = new Set<object>()
+  let current = error
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current)
+    const candidate = current as { code?: unknown; status?: unknown; statusCode?: unknown; cause?: unknown }
+    if (typeof candidate.code === 'string') {
+      switch (candidate.code) {
+        case 'ABORTED':
+        case 'ABORT_ERR':
+          return 'cancelled'
+        case 'TIMEOUT':
+        case 'ETIMEDOUT':
+          return 'timeout'
+        case 'RATE_LIMIT':
+        case 'HTTP_429':
+          return 'rate-limit'
+        case 'AUTH':
+        case 'MISSING_CREDENTIAL':
+        case 'INVALID_CREDENTIAL':
+        case 'ACCOUNT_SIGN_IN_REQUIRED':
+        case 'ACCOUNT_TOKEN_INVALID':
+        case 'HTTP_401':
+        case 'HTTP_403':
+          return 'authentication'
+        case 'CONTEXT_WINDOW_EXCEEDED':
+        case 'INVALID_MODEL_MAX_TOKENS':
+          return 'token-limit'
+        case 'INVALID_TOOL_ARGUMENTS':
+          return 'validation'
+        case 'TRANSPORT':
+        case 'STREAM_CLOSED':
+        case 'ECONNRESET':
+        case 'ECONNREFUSED':
+        case 'ENOTFOUND':
+          return 'network'
+        case 'EACCES':
+        case 'ENOSPC':
+        case 'ERR_SQLITE_ERROR':
+          return 'storage'
+      }
+    }
+    const status = typeof candidate.status === 'number' ? candidate.status : candidate.statusCode
+    if (status === 429) return 'rate-limit'
+    if (status === 401 || status === 403) return 'authentication'
+    current = candidate.cause
+  }
+  return undefined
+}
+
+function classifyDiagnosticError(error: unknown, seen: Set<object>): string {
   if (isAbortError(error)) return 'cancelled'
-  const text = String(error instanceof Error ? error.message : error ?? '')
+  if (error instanceof TopicProjectionError) {
+    switch (error.diagnostics.category) {
+      case 'timeout': return 'timeout'
+      case 'max-tokens': return 'token-limit'
+      case 'schema-invalid':
+      case 'validation-failed': return 'validation'
+      case 'provider-failed': {
+        if (error.diagnostics.reason === 'topic input exceeds model context capacity') return 'token-limit'
+        const cause = (error as { cause?: unknown }).cause
+        if (cause !== undefined && (typeof cause !== 'object' || cause === null || !seen.has(cause))) {
+          if (typeof cause === 'object' && cause !== null) seen.add(cause)
+          return classifyDiagnosticError(cause, seen)
+        }
+        return 'internal'
+      }
+      default: return 'internal'
+    }
+  }
+  if (error instanceof ModelJsonResponseError) {
+    const headline = stripDiagnosticPayload(error.message.slice(0, 8000))
+    return /token.*limit|truncat|max-tokens|context.*(window|length|limit|capacity)/i.test(headline) ? 'token-limit' : 'validation'
+  }
+  const coded = categoryFromCode(error)
+  if (coded) return coded
+  const text = stripDiagnosticPayload(errorMessageText(error).slice(0, 8000)).trim()
   if (/timeout|timed out|超时/i.test(text)) return 'timeout'
-  if (/429|rate.?limit/i.test(text)) return 'rate-limit'
-  if (/401|403|unauthori|forbidden|credential/i.test(text)) return 'authentication'
-  if (/token.*limit|truncat|max-tokens|context.*(window|length|limit)/i.test(text)) return 'token-limit'
+  if (/(?:\bhttp(?:\/[\d.]+)?[\s:]+|\bstatus(?:\s+code)?["']?[\s:=]+|\bcode["']?[\s:=]+|\berror["']?[\s:=]+|\[)429\b|\b429\s+(?:too many requests|rate.?limit)\b|^429$|too many requests|rate.?limit/i.test(text)) return 'rate-limit'
+  if (/(?:\bhttp(?:\/[\d.]+)?[\s:]+|\bstatus(?:\s+code)?["']?[\s:=]+|\bcode["']?[\s:=]+|\berror["']?[\s:=]+|\[)40[13]\b|\b40[13]\s+(?:unauthori|forbidden)\b|^40[13]$|unauthori|forbidden|credential/i.test(text)) return 'authentication'
+  if (/token.*limit|truncat|max-tokens|context.*(window|length|limit|capacity)/i.test(text)) return 'token-limit'
   if (/json|schema|invalid|validation/i.test(text)) return 'validation'
   if (/sqlite|database|storage|EACCES|ENOSPC|write failed/i.test(text)) return 'storage'
   if (/abort|cancel/i.test(text)) return 'cancelled'
   if (/network|fetch|ECONN|ENOTFOUND/i.test(text)) return 'network'
   return 'internal'
+}
+
+export function diagnosticCategory(error: unknown): string {
+  const seen = new Set<object>()
+  if (typeof error === 'object' && error !== null) seen.add(error)
+  return classifyDiagnosticError(error, seen)
 }
 
 const SCHEMA = `
@@ -351,7 +445,7 @@ export async function* observeModelStream(recorder: DiagnosticsRecorder, scope: 
         finished = true
         if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
           cancelled = chunk.reason.kind === 'aborted'
-          failure = cancelled ? Object.assign(new Error(chunk.reason.failure?.message ?? 'aborted'), { name: 'AbortError' }) : chunk.reason.failure.message
+          failure = cancelled ? Object.assign(new Error(chunk.reason.failure?.message ?? 'aborted'), { name: 'AbortError' }) : (chunk.reason.failure ?? 'error')
         } else if (chunk.reason.kind === 'max-tokens') failure = 'max-tokens'
       }
       yield chunk

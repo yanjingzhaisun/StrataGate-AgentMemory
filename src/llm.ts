@@ -1322,6 +1322,29 @@ Use project scope for repository decisions, user scope for stable preferences/id
     let topicRetryFeedback = ''
     let topicSchemaHint = ''
     let offFallback = false
+    const recordValidationRetry = (error: ModelJsonResponseError | TopicProjectionError, finishKind?: string): boolean => {
+      const scope = this.diagnosticScopes.getStore()
+      if (scope) this.diagnostics?.record(scope, { validationFailures: 1 }, { error })
+      let retryError: ModelJsonResponseError | TopicProjectionError = error
+      if (isTopic && error instanceof TopicProjectionError) {
+        const safe = new TopicProjectionError(error.diagnostics.category, error.diagnostics.reason, { ...topicDiagnostics, ...error.diagnostics })
+        const schemaDetail = topicSchemaHint ? ` Structural schema mismatches: ${topicSchemaHint}.` : ''
+        topicSchemaHint = ''
+        topicRetryFeedback = `\nCorrect the previous Topic output using these validation errors: ${JSON.stringify(safe.diagnostics)}.${schemaDetail} Return the complete result; preserve evidence, references and Event assignments. Unsaved invalid overview drafts may be omitted; stored valid overviews are inherited. Do not truncate text, omit Events, or fabricate sources to bypass validation.`
+        retryError = safe
+      }
+      lastError = finishKind === 'max-tokens'
+        ? new ModelJsonResponseError(
+          `StrataGate ${STRUCTURED_TOOLS[kind].name} call was truncated before valid arguments`,
+          { cause: retryError, response: lastResponse },
+        )
+        : retryError
+      if ((kind === 'graphProjector' || kind === 'topicProjector' || kind === 'dailyLetter') && finishKind === 'max-tokens') return false
+      if (attemptsUsed < JSON_RESPONSE_ATTEMPTS) {
+        this.ctx.logger.warn(`stratagate-memory model returned an invalid structured tool call; retrying (${attemptsUsed}/${JSON_RESPONSE_ATTEMPTS})`)
+      }
+      return true
+    }
     for (let attempt = 1; attempt <= JSON_RESPONSE_ATTEMPTS; attempt += 1) {
       assertActive?.()
       attemptsUsed = attempt
@@ -1472,6 +1495,20 @@ Use project scope for repository decisions, user scope for stable preferences/id
           offFallback = true
           this.warnOffFallbackOnce(routeKey, `${baseRoute.provider}/${baseRoute.model} rejected reasoningEffort=off; retrying once without it`)
           attempt -= 1
+          continue
+        }
+        if (!isTerminalModelError(error) && isInvalidToolArguments(error)) {
+          const expectedTool = STRUCTURED_TOOLS[kind].name
+          if (isTopic) {
+            recordValidationRetry(topicError('schema-invalid', 'tool arguments are not valid JSON'))
+            continue
+          }
+          const received = error instanceof Error ? error.message.split(/\r?\n+Received arguments:\r?\n?/i)[1] : undefined
+          lastResponse = received ? `tool-call ${expectedTool}: ${received}` : ''
+          recordValidationRetry(new ModelJsonResponseError(
+            `StrataGate ${expectedTool} arguments were not valid JSON`,
+            { cause: error, ...(lastResponse ? { response: lastResponse } : {}) },
+          ))
           continue
         }
         if (isTopic) {
@@ -1630,26 +1667,7 @@ Use project scope for repository decisions, user scope for stable preferences/id
         return parsed
       } catch (error) {
         if (!(error instanceof ModelJsonResponseError) && !(isTopic && error instanceof TopicProjectionError)) throw error
-        const scope = this.diagnosticScopes.getStore()
-        if (scope) this.diagnostics?.record(scope, { validationFailures: 1 }, { error })
-        let retryError: ModelJsonResponseError | TopicProjectionError = error
-        if (isTopic && error instanceof TopicProjectionError) {
-          const safe = new TopicProjectionError(error.diagnostics.category, error.diagnostics.reason, { ...topicDiagnostics, ...error.diagnostics })
-          const schemaDetail = topicSchemaHint ? ` Structural schema mismatches: ${topicSchemaHint}.` : ''
-          topicSchemaHint = ''
-          topicRetryFeedback = `\nCorrect the previous Topic output using these validation errors: ${JSON.stringify(safe.diagnostics)}.${schemaDetail} Return the complete result; preserve evidence, references and Event assignments. Unsaved invalid overview drafts may be omitted; stored valid overviews are inherited. Do not truncate text, omit Events, or fabricate sources to bypass validation.`
-          retryError = safe
-        }
-        lastError = finish.kind === 'max-tokens'
-          ? new ModelJsonResponseError(
-            `StrataGate ${STRUCTURED_TOOLS[kind].name} call was truncated before valid arguments`,
-            { cause: retryError, response: responseForError },
-          )
-          : retryError
-        if ((kind === 'graphProjector' || kind === 'topicProjector' || kind === 'dailyLetter') && finish.kind === 'max-tokens') break
-        if (attempt < JSON_RESPONSE_ATTEMPTS) {
-          this.ctx.logger.warn(`stratagate-memory model returned an invalid structured tool call; retrying (${attempt}/${JSON_RESPONSE_ATTEMPTS})`)
-        }
+        if (!recordValidationRetry(error, finish.kind)) break
       }
     }
     if (isTopic && lastError instanceof TopicProjectionError) throw lastError
@@ -1780,6 +1798,18 @@ function isNoAdapter(error: unknown): boolean {
     seen.add(current)
     const candidate = current as { code?: unknown; cause?: unknown }
     if (candidate.code === 'NO_ADAPTER') return true
+    current = candidate.cause
+  }
+  return false
+}
+
+function isInvalidToolArguments(error: unknown): boolean {
+  const seen = new Set<object>()
+  let current = error
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current)
+    const candidate = current as { code?: unknown; cause?: unknown }
+    if (candidate.code === 'INVALID_TOOL_ARGUMENTS') return true
     current = candidate.cause
   }
   return false
