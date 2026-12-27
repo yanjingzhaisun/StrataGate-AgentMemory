@@ -2058,4 +2058,22 @@ describe('read-only daily-note admin routes', () => {
     expect(status).toBe(413)
     expect(JSON.parse(raw)).toEqual({ error: 'Job dismissal exceeds 64 KB' })
   })
+
+  it('exposes custom namespacePrefix in overview and resolves memories via projectKey', async () => {
+    const customNs = 'sphatika:project:ae96d318690261889aa0'
+    const customRuntime = {
+      ...runtime,
+      adminNamespacePrefix: () => 'sphatika',
+      adminNamespaces: async () => [customNs],
+      adminSnapshot: async (namespace: string) => namespace === customNs ? snapshot : null,
+      adminSnapshotEntries: async () => [{ namespace: customNs, revision: 7, snapshot }],
+    } as unknown as StrataGateRuntime
+    const overviewRes = await request('/api/stratagate/overview', 'GET', customRuntime)
+    expect(overviewRes.status).toBe(200)
+    expect(overviewRes.body.namespacePrefix).toBe('sphatika')
+
+    const blocksRes = await request('/api/stratagate/memories?projectKey=ae96d318690261889aa0&kind=blocks&threadId=s1', 'GET', customRuntime)
+    expect(blocksRes.status).toBe(200)
+    expect(blocksRes.body.namespace).toBe(customNs)
+  })
 })

@@ -2427,7 +2427,10 @@ window.__ModuleLoader__.load({
         if (reason?.status !== 400 || !String(reason.message).includes('namespace is required') || workspacePath === '(session)') throw reason
         return workspaceProjectKey(workspacePath).then((key) => {
           if (!key) throw new Error('无法读取当前会话的工作区标识。')
-          return loadSessionBlocks('dsh:project:' + key, feed.sessionId, controller.signal)
+          return api('memories', { projectKey: key, kind: 'blocks', threadId: feed.sessionId, offset: 0, limit: 200 }, { signal: controller.signal }).catch((fallbackReason) => {
+            if (fallbackReason?.status !== 400 || !String(fallbackReason.message).includes('namespace is required')) throw fallbackReason
+            return loadSessionBlocks('dsh:project:' + key, feed.sessionId, controller.signal)
+          })
         })
       }).then((page) => {
         feed.namespace = page.namespace
@@ -9974,6 +9977,15 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function resolveNamespacePrefix(overview) {
+      const explicit = String(overview?.namespacePrefix || '').trim()
+      if (explicit) return explicit
+      const matched = (overview?.namespaces || [])
+        .map((item) => String(item?.namespace || ''))
+        .find((value) => value.includes(':project:'))
+      return matched ? matched.split(':project:')[0] : 'dsh'
+    }
+
     function workspaceOptionLabel(item, workspaceTitles, mappingAvailable) {
       const name = projectName(item, workspaceTitles)
       const directory = (item.project?.primaryDirectory || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop()
@@ -10191,7 +10203,7 @@ window.__ModuleLoader__.load({
       const feedbackNavigationStateRef = React.useRef(navigationState)
       const namespaceNavigationRef = React.useRef(null)
       const directoryScrollRef = React.useRef(null)
-      const [hostNamespaces, setHostNamespaces] = React.useState([])
+      const [hostProjectKeys, setHostProjectKeys] = React.useState([])
       const hostSignatureRef = React.useRef(workspaceSignature)
       const conversationIdRef = React.useRef(conversationId)
       conversationIdRef.current = conversationId
@@ -10227,7 +10239,7 @@ window.__ModuleLoader__.load({
           sessionIds: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.map(String) : [],
         }))).then((entries) => {
           if (!active) return
-          setHostNamespaces(entries.filter(({ key }) => key).map(({ key }) => ({ namespace: 'dsh:project:' + key })))
+          setHostProjectKeys(entries.filter(({ key }) => key).map(({ key }) => key))
           setWorkspaceTitles(Object.fromEntries(entries.filter(({ key, title }) => key && title).map(({ key, title }) => [key, title])))
           setWorkspaceSessionIds(Object.fromEntries(entries.filter(({ key }) => key).map(({ key, sessionIds }) => [key, sessionIds])))
         })
@@ -10370,6 +10382,10 @@ window.__ModuleLoader__.load({
         return () => { stopped = true; if (timer !== null) window.clearTimeout(timer) }
       }, [workspaceSignature, loadDashboard])
 
+      const namespacePrefix = resolveNamespacePrefix(overview)
+      const hostNamespaces = overviewLoadedRef.current
+        ? hostProjectKeys.map((key) => ({ namespace: namespacePrefix + ':project:' + key }))
+        : []
       const workspaceOptions = [...(overview.namespaces || [])]
       const projectMetadata = overview.workspaceProjects || []
       for (const project of projectMetadata) {
@@ -10450,7 +10466,7 @@ window.__ModuleLoader__.load({
           if (!ws) continue
           const project = projectMetadata.find(item => item.projectId === ws.workspaceId || (item.sessionIds || []).includes(id))
           const fallback = Object.entries(workspaceSessionIds).find(([, ids]) => ids.includes(id))
-          target = project?.namespace || (overview.projectMappingAvailable !== true && fallback ? 'dsh:project:' + fallback[0] : '')
+          target = project?.namespace || (overview.projectMappingAvailable !== true && fallback ? namespacePrefix + ':project:' + fallback[0] : '')
           if (target) break
         }
         if (!target) return

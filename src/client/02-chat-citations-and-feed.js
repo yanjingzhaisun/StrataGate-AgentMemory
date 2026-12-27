@@ -521,7 +521,10 @@
         if (reason?.status !== 400 || !String(reason.message).includes('namespace is required') || workspacePath === '(session)') throw reason
         return workspaceProjectKey(workspacePath).then((key) => {
           if (!key) throw new Error('无法读取当前会话的工作区标识。')
-          return loadSessionBlocks('dsh:project:' + key, feed.sessionId, controller.signal)
+          return api('memories', { projectKey: key, kind: 'blocks', threadId: feed.sessionId, offset: 0, limit: 200 }, { signal: controller.signal }).catch((fallbackReason) => {
+            if (fallbackReason?.status !== 400 || !String(fallbackReason.message).includes('namespace is required')) throw fallbackReason
+            return loadSessionBlocks('dsh:project:' + key, feed.sessionId, controller.signal)
+          })
         })
       }).then((page) => {
         feed.namespace = page.namespace

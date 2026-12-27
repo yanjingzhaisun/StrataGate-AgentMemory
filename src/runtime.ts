@@ -5683,6 +5683,10 @@ export class StrataGateRuntime {
     return dirname(resolve(this.config.database))
   }
 
+  adminNamespacePrefix(): string {
+    return this.config.namespacePrefix
+  }
+
   async adminDailyNotes(namespace: string) {
     const dates = await this.dailyNotes.dates(namespace)
     return { scope: this.dailyNotes.scope, enabled: this.dailyNotesEnabled, timeZone: this.dailyNotes.timeZone,

@@ -450,6 +450,7 @@ async function overview(runtime: StrataGateRuntime, cachedEntries?: readonly Adm
     // that writes them, so the panel never has to guess the effective values.
     vectorSettings: runtime.adminVectorSettings?.() ?? { embeddingUrl: '', embeddingKey: '', embeddingKeyConfigured: false, embeddingModel: '', vectorWeight: 1, embeddingMinScore: 0.3, embeddingReady: false, rerankUrl: '', rerankKey: '', rerankKeyConfigured: false, rerankModel: '', rerankReady: false },
     dataDirectory: runtime.adminDataDirectory?.() ?? null,
+    namespacePrefix: runtime.adminNamespacePrefix?.() ?? 'dsh',
     pluginVersion: STRATAGATE_DSH_VERSION,
     harnessVersion: installedPackageVersion(['@deepseek-ai/dsh', '@deepseek-ai/dsh-session']),
     workspaceProjects: runtime.listWorkspaceProjectMetadata?.() ?? [],
@@ -464,6 +465,12 @@ async function memories(runtime: StrataGateRuntime, url: URL): Promise<unknown> 
   if (!namespace && url.searchParams.get('threadId') && runtime.hasWorkspaceProjectMapping?.()) {
     namespace = await runtime.resolveKnownSessionNamespace(url.searchParams.get('threadId')!) ?? ''
     if (!namespace) throw new AdminHttpError(404, 'Session workspace is not available')
+  }
+  if (!namespace) {
+    const projectKey = url.searchParams.get('projectKey')?.trim() ?? ''
+    if (/^[a-f0-9]{16,64}$/i.test(projectKey)) {
+      namespace = `${runtime.adminNamespacePrefix?.() ?? 'dsh'}:project:${projectKey.toLowerCase()}`
+    }
   }
   if (!namespace) throw new AdminHttpError(400, 'namespace is required')
   const kind = url.searchParams.get('kind') ?? 'events'

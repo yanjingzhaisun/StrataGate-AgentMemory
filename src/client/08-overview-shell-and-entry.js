@@ -1,3 +1,12 @@
+    function resolveNamespacePrefix(overview) {
+      const explicit = String(overview?.namespacePrefix || '').trim()
+      if (explicit) return explicit
+      const matched = (overview?.namespaces || [])
+        .map((item) => String(item?.namespace || ''))
+        .find((value) => value.includes(':project:'))
+      return matched ? matched.split(':project:')[0] : 'dsh'
+    }
+
     function workspaceOptionLabel(item, workspaceTitles, mappingAvailable) {
       const name = projectName(item, workspaceTitles)
       const directory = (item.project?.primaryDirectory || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop()
@@ -215,7 +224,7 @@
       const feedbackNavigationStateRef = React.useRef(navigationState)
       const namespaceNavigationRef = React.useRef(null)
       const directoryScrollRef = React.useRef(null)
-      const [hostNamespaces, setHostNamespaces] = React.useState([])
+      const [hostProjectKeys, setHostProjectKeys] = React.useState([])
       const hostSignatureRef = React.useRef(workspaceSignature)
       const conversationIdRef = React.useRef(conversationId)
       conversationIdRef.current = conversationId
@@ -251,7 +260,7 @@
           sessionIds: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.map(String) : [],
         }))).then((entries) => {
           if (!active) return
-          setHostNamespaces(entries.filter(({ key }) => key).map(({ key }) => ({ namespace: 'dsh:project:' + key })))
+          setHostProjectKeys(entries.filter(({ key }) => key).map(({ key }) => key))
           setWorkspaceTitles(Object.fromEntries(entries.filter(({ key, title }) => key && title).map(({ key, title }) => [key, title])))
           setWorkspaceSessionIds(Object.fromEntries(entries.filter(({ key }) => key).map(({ key, sessionIds }) => [key, sessionIds])))
         })
@@ -394,6 +403,10 @@
         return () => { stopped = true; if (timer !== null) window.clearTimeout(timer) }
       }, [workspaceSignature, loadDashboard])
 
+      const namespacePrefix = resolveNamespacePrefix(overview)
+      const hostNamespaces = overviewLoadedRef.current
+        ? hostProjectKeys.map((key) => ({ namespace: namespacePrefix + ':project:' + key }))
+        : []
       const workspaceOptions = [...(overview.namespaces || [])]
       const projectMetadata = overview.workspaceProjects || []
       for (const project of projectMetadata) {
@@ -474,7 +487,7 @@
           if (!ws) continue
           const project = projectMetadata.find(item => item.projectId === ws.workspaceId || (item.sessionIds || []).includes(id))
           const fallback = Object.entries(workspaceSessionIds).find(([, ids]) => ids.includes(id))
-          target = project?.namespace || (overview.projectMappingAvailable !== true && fallback ? 'dsh:project:' + fallback[0] : '')
+          target = project?.namespace || (overview.projectMappingAvailable !== true && fallback ? namespacePrefix + ':project:' + fallback[0] : '')
           if (target) break
         }
         if (!target) return

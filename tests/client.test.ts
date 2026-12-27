@@ -47,7 +47,7 @@ function loadSupportHelpers(stateValues: unknown[] = [], globals: Record<string,
   const instrumented = source.replace(
     "    exports.name = 'stratagate-dsh'",
     "    exports.__test = { feedbackEmailUrl, copyReportAndComposeEmail, handleFeedbackEmailResult, HeaderStarLink, loadStarCount, formatStarCount, GitHubMarkIcon, StrataGateMark, GITHUB_FEEDBACK_ENABLED, FEEDBACK_EMAIL, EMAIL_BODY_HINT, feedbackDraftMarkdown, restoreFeedbackDraftValues, shouldExpandFeedbackPreview, handleFeedbackIssueResult, issueUrl, buildSupportReport, copyReportAndOpenIssue, downloadSupportReport, readFeedbackDeepLink, readFeedbackNavigationState, readNewFeedbackNavigationState, readGraphNodeNavigationState, readGraphNodeDeepLink, consumeFeedbackDeepLink, consumeGraphNodeDeepLink, feedbackLinkTarget, navigateToFeedback, navigateToGraphNode, installFeedbackLinkNavigation, NodePill, StaticEntityPill, EventMetadata, MemoryWeightTrajectory, ProcessingStatus, summaryUnavailable, SummaryUnavailable, TopicBootstrapNotice, taskStatus, OverviewPage, ProfilePage, ProfileLimitSettings, SettingsPage, SupportPage, ISSUE_URL, ISSUE_BODY_HINT, FEEDBACK_AI_PROMPT, apply }; exports.name = 'stratagate-dsh'",
-  ).replace('exports.__test = {', 'exports.__test = { hostSessionOrder, mostRecentlyMessagedSessionId, readHostStorage, workspaceOptionLabel, shortTermFeed, refreshShortTermFeed, workspaceProjectKey, projectName, RetrievalModelSettings, MoreHome, DisplayPage, DailyNotesPage, DailyNotesSettings, renderDailyMarkdown, dailyRelative, dailyInline, DreamingPanel, overviewRuntimeState, MemoryPage, LongTermPage, ShortTermPage, BlockLayerPanel, visibleBlockLevel, BlockSelectionFeedback,')
+  ).replace('exports.__test = {', 'exports.__test = { hostSessionOrder, mostRecentlyMessagedSessionId, readHostStorage, resolveNamespacePrefix, workspaceOptionLabel, shortTermFeed, refreshShortTermFeed, workspaceProjectKey, projectName, RetrievalModelSettings, MoreHome, DisplayPage, DailyNotesPage, DailyNotesSettings, renderDailyMarkdown, dailyRelative, dailyInline, DreamingPanel, overviewRuntimeState, MemoryPage, LongTermPage, ShortTermPage, BlockLayerPanel, visibleBlockLevel, BlockSelectionFeedback,')
   .replace('exports.__test = {', 'exports.__test = { SystemPage, EventDetail, EventMemoryDetails, EventProvenanceTabs, EventDossierRail,')
   let definition: any
   runInNewContext(instrumented, {
@@ -183,6 +183,34 @@ describe('StrataGate Web client contract', () => {
     expect(await workspaceProjectKey('/')).toBe(hash('/'))
     const key = hash('c:/project')
     expect(projectName({ namespace: 'dsh:project:' + key, workspaceName: 'old' }, { [key]: '宿主标题' })).toBe('宿主标题')
+  })
+
+  it('resolves custom namespacePrefix from overview and uses projectKey before falling back to dsh:project:', async () => {
+    const { webcrypto, createHash } = await import('node:crypto')
+    const hash = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 20)
+    const { resolveNamespacePrefix, shortTermFeed, refreshShortTermFeed } = loadSupportHelpers([], {
+      crypto: webcrypto,
+      TextEncoder,
+      AbortController,
+      DOMException,
+      fetch: vi.fn(async (url: string) => {
+        if (!url.includes('projectKey=') && !url.includes('namespace=')) {
+          return { ok: false, status: 400, json: async () => ({ error: 'namespace is required' }) }
+        }
+        if (url.includes('projectKey=')) {
+          const key = new URL(url, 'http://localhost').searchParams.get('projectKey')
+          return { ok: true, json: async () => ({ namespace: `sphatika:project:${key}`, activeThreadId: 'session-custom', items: [], total: 0 }) }
+        }
+        return { ok: false, status: 404, json: async () => ({ error: 'not found' }) }
+      }),
+    })
+    expect(resolveNamespacePrefix({ namespacePrefix: 'sphatika', namespaces: [] })).toBe('sphatika')
+    expect(resolveNamespacePrefix({ namespaces: [{ namespace: 'sphatika:project:abc' }] })).toBe('sphatika')
+    expect(resolveNamespacePrefix({ namespaces: [] })).toBe('dsh')
+
+    const feed = shortTermFeed('session-custom')
+    await refreshShortTermFeed(feed, '/vol1/1000/dsh/workspace', 'test', true)
+    expect(feed.snapshot.payload.namespace).toBe('sphatika:project:' + hash('/vol1/1000/dsh/workspace'))
   })
 
   it.each(['embedding', 'rerank'])('shows confirmed saved state only after %s settings are available', (kind) => {
